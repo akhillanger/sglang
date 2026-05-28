@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import time
 from typing import List, Optional
 
 from sglang.srt.environ import envs
@@ -99,6 +100,31 @@ class MooncakeTransferEngine:
         gpu_id: Optional[int] = None,
         ib_device: Optional[str] = None,
     ):
+        self.hostname = hostname
+        self.gpu_id = gpu_id if gpu_id is not None else 0
+        self._use_tent = envs.SGLANG_MOONCAKE_USE_TENT.get()
+        self._tent = None
+        self._tent_segments = {}
+
+        if self._use_tent:
+            try:
+                import tent
+            except ImportError as e:
+                raise ImportError(
+                    "SGLANG_MOONCAKE_USE_TENT=1 requires the TENT Python "
+                    "module to be importable. Add the Mooncake TENT build "
+                    "directory to PYTHONPATH or install the package."
+                ) from e
+            self._tent = tent
+            self.engine = tent.TransferEngine()
+            self.ib_device = ""
+            self.session_id = self.engine.get_segment_name()
+            logger.info(
+                "Initialized TENT-backed MooncakeTransferEngine segment=%s",
+                self.session_id,
+            )
+            return
+
         try:
             from mooncake.engine import TransferEngine
         except ImportError as e:
@@ -109,8 +135,6 @@ class MooncakeTransferEngine:
             ) from e
 
         self.engine = TransferEngine()
-        self.hostname = hostname
-        self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
         # in which case RDMA HCA selection is irrelevant; pass empty device.
         if os.environ.get("MC_FORCE_TCP") == "1":
@@ -126,38 +150,66 @@ class MooncakeTransferEngine:
             self.hostname, self.engine.get_rpc_port()
         ).to_host_port_str()
 
+    def _open_tent_segment(self, session_id: str) -> int:
+        handle = self._tent_segments.get(session_id)
+        if handle is None:
+            handle = self.engine.open_segment(session_id)
+            self._tent_segments[session_id] = handle
+        return handle
+
     def register(self, ptr, length):
-        try:
-            ret_value = self.engine.register_memory(ptr, length)
-        except Exception:
-            # Mark register as failed
-            ret_value = -1
+        if self._use_tent:
+            try:
+                self.engine.register_local_memory(ptr, length)
+                ret_value = 0
+            except Exception:
+                ret_value = -1
+        else:
+            try:
+                ret_value = self.engine.register_memory(ptr, length)
+            except Exception:
+                # Mark register as failed
+                ret_value = -1
 
         if ret_value != 0:
             logger.debug("Mooncake memory registration %s failed.", ptr)
 
     def deregister(self, ptr):
-        try:
-            ret_value = self.engine.unregister_memory(ptr)
-        except Exception:
-            # Mark deregister as failed
-            ret_value = -1
+        if self._use_tent:
+            try:
+                self.engine.unregister_local_memory(ptr)
+                ret_value = 0
+            except Exception:
+                ret_value = -1
+        else:
+            try:
+                ret_value = self.engine.unregister_memory(ptr)
+            except Exception:
+                # Mark deregister as failed
+                ret_value = -1
 
         if ret_value != 0:
             logger.debug("Mooncake memory deregistration %s failed.", ptr)
 
     def batch_register(self, ptrs: List[int], lengths: List[int]) -> int:
         """Batch register multiple memory regions."""
-        try:
-            ret_value = self.engine.batch_register_memory(ptrs, lengths)
-        except Exception:
-            # Mark batch register as failed
-            ret_value = -1
-            if not hasattr(self.engine, "batch_register_memory"):
-                raise RuntimeError(
-                    "Mooncake's batch register requires a newer version of "
-                    "mooncake-transfer-engine. Please upgrade Mooncake."
-                )
+        if self._use_tent:
+            try:
+                self.engine.register_local_memory_batch(ptrs, lengths)
+                ret_value = 0
+            except Exception:
+                ret_value = -1
+        else:
+            try:
+                ret_value = self.engine.batch_register_memory(ptrs, lengths)
+            except Exception:
+                # Mark batch register as failed
+                ret_value = -1
+                if not hasattr(self.engine, "batch_register_memory"):
+                    raise RuntimeError(
+                        "Mooncake's batch register requires a newer version of "
+                        "mooncake-transfer-engine. Please upgrade Mooncake."
+                    )
 
         if ret_value != 0:
             logger.debug("Mooncake batch memory registration failed.")
@@ -165,11 +217,18 @@ class MooncakeTransferEngine:
 
     def batch_deregister(self, ptrs: List[int]) -> int:
         """Batch deregister multiple memory regions."""
-        try:
-            ret_value = self.engine.batch_unregister_memory(ptrs)
-        except Exception:
-            # Mark batch deregister as failed
-            ret_value = -1
+        if self._use_tent:
+            try:
+                self.engine.unregister_local_memory_batch(ptrs)
+                ret_value = 0
+            except Exception:
+                ret_value = -1
+        else:
+            try:
+                ret_value = self.engine.batch_unregister_memory(ptrs)
+            except Exception:
+                # Mark batch deregister as failed
+                ret_value = -1
 
         if ret_value != 0:
             logger.debug("Mooncake batch memory deregistration failed.")
@@ -208,6 +267,11 @@ class MooncakeTransferEngine:
         self, session_id: str, buffer: int, peer_buffer_address: int, length: int
     ) -> int:
         """Synchronously transfer data to the specified address."""
+        if self._use_tent:
+            return self._tent_batch_transfer_sync(
+                session_id, [buffer], [peer_buffer_address], [length]
+            )
+
         try:
             ret = self.engine.transfer_sync_write(
                 session_id, buffer, peer_buffer_address, length
@@ -233,6 +297,11 @@ class MooncakeTransferEngine:
         lengths: List[int],
     ) -> int:
         """Synchronously transfer data to the specified addresses in batches."""
+        if self._use_tent:
+            return self._tent_batch_transfer_sync(
+                session_id, buffers, peer_buffer_addresses, lengths
+            )
+
         try:
             ret = self.engine.batch_transfer_sync_write(
                 session_id, buffers, peer_buffer_addresses, lengths
@@ -256,13 +325,102 @@ class MooncakeTransferEngine:
             )
         return ret
 
+    def _tent_batch_transfer_sync(
+        self,
+        session_id: str,
+        buffers: List[int],
+        peer_buffer_addresses: List[int],
+        lengths: List[int],
+    ) -> int:
+        if not buffers:
+            return 0
+        if not (len(buffers) == len(peer_buffer_addresses) == len(lengths)):
+            return -1
+        try:
+            target_id = self._open_tent_segment(session_id)
+            requests = [
+                self._tent.Request(
+                    self._tent.OpCode.WRITE,
+                    int(src),
+                    target_id,
+                    int(dst),
+                    int(length),
+                )
+                for src, dst, length in zip(buffers, peer_buffer_addresses, lengths)
+            ]
+            batch_id = self.engine.allocate_transfer_batch(len(requests))
+            if not batch_id:
+                return -1
+            try:
+                self.engine.submit_transfer(batch_id, requests)
+                while True:
+                    status = self.engine.get_transfer_status_overall(batch_id)
+                    if status.state == self._tent.TransferStatusEnum.COMPLETED:
+                        return 0
+                    if status.state != self._tent.TransferStatusEnum.PENDING:
+                        return -1
+                    time.sleep(0.0005)
+            finally:
+                self.engine.free_transfer_batch(batch_id)
+        except Exception:
+            logger.exception("TENT batch transfer failed")
+            return -1
+
+    def transfer_paged_sync(
+        self,
+        session_id: str,
+        src_layer_ptrs: List[int],
+        dst_layer_ptrs: List[int],
+        src_page_indices: List[int],
+        dst_page_indices: List[int],
+        page_bytes: int,
+    ) -> int:
+        if self._use_tent:
+            try:
+                target_id = self._open_tent_segment(session_id)
+                self.engine.transfer_paged_sync(
+                    target_id,
+                    src_layer_ptrs,
+                    dst_layer_ptrs,
+                    src_page_indices,
+                    dst_page_indices,
+                    page_bytes,
+                )
+                return 0
+            except Exception:
+                logger.exception("TENT paged KV transfer failed")
+                return -1
+
+        transfer_paged = getattr(self.engine, "transfer_paged_sync_write", None)
+        if transfer_paged is None:
+            transfer_paged = getattr(self.engine, "transfer_paged_sync", None)
+        if transfer_paged is None:
+            return -2
+        try:
+            return transfer_paged(
+                session_id,
+                src_layer_ptrs,
+                dst_layer_ptrs,
+                src_page_indices,
+                dst_page_indices,
+                page_bytes,
+            )
+        except Exception:
+            logger.exception("Mooncake paged KV transfer failed")
+            return -1
+
     def get_session_id(self):
         return self.session_id
 
     def send_probe(self, peer_session_id: str) -> int:
+        if self._use_tent:
+            # TENT does not currently expose probePeerAliveByID in Python.
+            return 0
         return self.engine.send_probe(peer_session_id)
 
     def get_engine(self):
+        if self._use_tent:
+            return self.engine
         return self.engine.get_engine()
 
     def get_ib_device(self):
