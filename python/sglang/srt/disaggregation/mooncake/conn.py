@@ -559,6 +559,53 @@ class MooncakeKVManager(CommonKVManager):
             mooncake_session_id, list(src_addrs), list(dst_addrs), list(lengths)
         )
 
+    def _get_kvcache_layer_params(
+        self,
+        src_data_ptrs: list[int],
+        dst_data_ptrs: list[int],
+        item_lens: list[int],
+    ) -> Optional[List[Tuple[int, int, int]]]:
+        # Decode pp size should be equal to prefill pp size or 1.
+        if self.is_mla_backend:
+            src_kv_ptrs, dst_kv_ptrs, layers_current_pp_stage = (
+                self.get_mla_kv_ptrs_with_pp(src_data_ptrs, dst_data_ptrs)
+            )
+            return [
+                (
+                    src_kv_ptrs[layer_id],
+                    dst_kv_ptrs[layer_id],
+                    item_lens[layer_id],
+                )
+                for layer_id in range(layers_current_pp_stage)
+            ]
+
+        src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage = (
+            self.get_mha_kv_ptrs_with_pp(src_data_ptrs, dst_data_ptrs)
+        )
+        # item_lens structure:
+        # [k_layer0, ..., k_layerN, v_layer0, ..., v_layerN]
+        if layers_current_pp_stage > len(dst_k_ptrs):
+            logger.error(
+                "Prefill transfer kvcache error, layers_current_pp_stage is out of range: "
+                f"layers_current_pp_stage={layers_current_pp_stage}, len(dst_k_ptrs)={len(dst_k_ptrs)}"
+            )
+            return None
+        return [
+            (
+                src_k_ptrs[layer_id],
+                dst_k_ptrs[layer_id],
+                item_lens[layer_id],
+            )
+            for layer_id in range(layers_current_pp_stage)
+        ] + [
+            (
+                src_v_ptrs[layer_id],
+                dst_v_ptrs[layer_id],
+                item_lens[layers_current_pp_stage + layer_id],
+            )
+            for layer_id in range(layers_current_pp_stage)
+        ]
+
     def _send_kvcache_generic(
         self,
         mooncake_session_id: str,
@@ -578,49 +625,11 @@ class MooncakeKVManager(CommonKVManager):
             prefill_data_indices, dst_data_indices
         )
 
-        layers_params = None
-
-        # Decode pp size should be equal to prefill pp size or 1
-        if self.is_mla_backend:
-            src_kv_ptrs, dst_kv_ptrs, layers_current_pp_stage = (
-                self.get_mla_kv_ptrs_with_pp(src_data_ptrs, dst_data_ptrs)
-            )
-            layers_params = [
-                (
-                    src_kv_ptrs[layer_id],
-                    dst_kv_ptrs[layer_id],
-                    item_lens[layer_id],
-                )
-                for layer_id in range(layers_current_pp_stage)
-            ]
-        else:
-            src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage = (
-                self.get_mha_kv_ptrs_with_pp(src_data_ptrs, dst_data_ptrs)
-            )
-            # item_lens structure: [k_layer0, k_layer1, ..., k_layerN, v_layer0, v_layer1, ..., v_layerN]
-            # Use correct item lengths for K and V separately
-            if layers_current_pp_stage > len(dst_k_ptrs):
-                logger.error(
-                    "Prefill transfer kvcache error, layers_current_pp_stage is out of range: "
-                    f"layers_current_pp_stage={layers_current_pp_stage}, len(dst_k_ptrs)={len(dst_k_ptrs)}"
-                )
-                return -1
-            layers_params = [
-                (
-                    src_k_ptrs[layer_id],
-                    dst_k_ptrs[layer_id],
-                    item_lens[layer_id],  # K item length
-                )
-                for layer_id in range(layers_current_pp_stage)
-            ] + [
-                (
-                    src_v_ptrs[layer_id],
-                    dst_v_ptrs[layer_id],
-                    item_lens[layers_current_pp_stage + layer_id],  # V item length
-                )
-                for layer_id in range(layers_current_pp_stage)
-            ]
-        assert layers_params is not None
+        layers_params = self._get_kvcache_layer_params(
+            src_data_ptrs, dst_data_ptrs, item_lens
+        )
+        if layers_params is None:
+            return -1
 
         def set_transfer_blocks(
             src_ptr: int, dst_ptr: int, item_len: int
@@ -667,6 +676,54 @@ class MooncakeKVManager(CommonKVManager):
             # compared to using multiple threads
             return process_layers(layers_params)
 
+    def _send_kvcache_paged(
+        self,
+        mooncake_session_id: str,
+        src_data_ptrs: list[int],
+        dst_data_ptrs: list[int],
+        item_lens: list[int],
+        prefill_data_indices: npt.NDArray[np.int32],
+        dst_data_indices: npt.NDArray[np.int32],
+    ) -> int:
+        layers_params = self._get_kvcache_layer_params(
+            src_data_ptrs, dst_data_ptrs, item_lens
+        )
+        if layers_params is None:
+            return -1
+        if not layers_params:
+            return 0
+
+        page_bytes = int(layers_params[0][2])
+        if any(int(item_len) != page_bytes for _, _, item_len in layers_params):
+            return -2
+
+        src_pages = np.asarray(prefill_data_indices, dtype=np.int32).reshape(-1)
+        dst_pages = np.asarray(dst_data_indices, dtype=np.int32).reshape(-1)
+        if src_pages.size != dst_pages.size:
+            return -1
+        if src_pages.size == 0:
+            return 0
+
+        start = time.perf_counter()
+        ret = self.engine.transfer_paged_sync(
+            mooncake_session_id,
+            [src for src, _, _ in layers_params],
+            [dst for _, dst, _ in layers_params],
+            src_pages.tolist(),
+            dst_pages.tolist(),
+            page_bytes,
+        )
+        if envs.SGLANG_MOONCAKE_PAGED_KV_LOG.get():
+            logger.info(
+                "Mooncake paged KV transfer ret=%s pages=%s layers=%s page_bytes=%s elapsed_ms=%.3f",
+                ret,
+                src_pages.size,
+                len(layers_params),
+                page_bytes,
+                (time.perf_counter() - start) * 1000,
+            )
+        return ret
+
     def send_kvcache(
         self,
         mooncake_session_id: str,
@@ -675,6 +732,18 @@ class MooncakeKVManager(CommonKVManager):
         dst_kv_indices: npt.NDArray[np.int32],
         executor: concurrent.futures.ThreadPoolExecutor,
     ):
+        if envs.SGLANG_MOONCAKE_PAGED_KV.get():
+            ret = self._send_kvcache_paged(
+                mooncake_session_id=mooncake_session_id,
+                src_data_ptrs=self.kv_args.kv_data_ptrs,
+                dst_data_ptrs=dst_kv_ptrs,
+                item_lens=self.kv_args.kv_item_lens,
+                prefill_data_indices=prefill_kv_indices,
+                dst_data_indices=dst_kv_indices,
+            )
+            if ret != -2:
+                return ret
+
         return self._send_kvcache_generic(
             mooncake_session_id=mooncake_session_id,
             src_data_ptrs=self.kv_args.kv_data_ptrs,
